@@ -7,7 +7,7 @@
 #include <set>
 #include <vector>
 
-#include <CcpTelemetry.h>
+#include <CCPTelemetry.h>
 
 #define TELEMETRY_ZONE( zone ) TelemetryZone telemetry_zone##__COUNTER__( TMCM_CPP, zone, __FILE__, __LINE__ )
 
@@ -25,8 +25,8 @@ const char* g_moduleName = "_socket";
 
 static_assert( sizeof( SOCKET_T ) == sizeof( uv_os_fd_t ), "Mismatching size between SOCKET_T and uv_os_fd_t" );
 
-#if __APPLE__
-// AppleClang doesn't know the _s versions yet, so we are forced to do the unsafe thing
+#if !_WIN32
+// Non-MSVC compilers don't know the _s versions, so we are forced to do the unsafe thing
 #ifndef __STDC_LIB_EXT1_
 #define memcpy_s(dst, dstsize, src, srcsize) memcpy(dst, src, srcsize)
 #define memmove_s(dst, dstsize, src, srcsize) memmove(dst, src, srcsize)
@@ -39,6 +39,49 @@ typedef unsigned int ULONG;
 
 static uv_key_t s_tlsKey;
 static std::set<uv_loop_t*> s_runningLoops;
+
+// Deferred channel sends — populated during uv_run callbacks, drained after uv_run returns.
+// This prevents tasklet switching during uv_run which breaks libuv's epoll state on Linux.
+static bool s_insideUvRun = false;
+struct DeferredChannelSend {
+	PyChannelObject* channel;
+	PyObject* value;
+};
+static std::vector<DeferredChannelSend> s_deferredSends;
+
+void DeferChannelSend( PyChannelObject* channel, PyObject* value )
+{
+	if( s_insideUvRun )
+	{
+		Py_INCREF( value );
+		Py_INCREF( (PyObject*)channel );
+		s_deferredSends.push_back( { channel, value } );
+	}
+	else
+	{
+		g_scheduler->PyChannel_Send( channel, value );
+	}
+}
+
+void DrainDeferredSends()
+{
+	// Process deferred sends outside of uv_run so tasklet switches are safe.
+	// Swap the vector first in case sends trigger more callbacks.
+	auto pending = std::move( s_deferredSends );
+	s_deferredSends.clear();
+	for( auto& ds : pending )
+	{
+		// Set channel preference to PREFER_SENDER so the main loop tasklet
+		// continues running after Send instead of switching to the receiver.
+		// The receiver will be queued and run during the scheduler's Run step.
+		auto oldPref = g_scheduler->PyChannel_GetPreference( ds.channel );
+		g_scheduler->PyChannel_SetPreference( ds.channel, PREFER_SENDER );
+		g_scheduler->PyChannel_Send( ds.channel, ds.value );
+		g_scheduler->PyChannel_SetPreference( ds.channel, oldPref );
+		Py_DECREF( ds.value );
+		Py_DECREF( (PyObject*)ds.channel );
+	}
+}
 
 static std::atomic_size_t s_bytesReceived{0};
 static std::atomic_size_t s_bytesSent{0};
@@ -113,9 +156,16 @@ int InitUvLoop() {
 	return status;
 }
 
+static int s_tickCount = 0;
 void TickUvLoop()
 {
 	uv_loop_t* loop = GetUvLoop();
+	if( s_tickCount < 5 || (s_tickCount % 10000 == 0) )
+	{
+		fprintf( stderr, "DEBUG TickUvLoop: loop=%p, alive=%d, tick=%d, handles=%d\n", (void*)loop, uv_loop_alive(loop), s_tickCount, (int)loop->active_handles );
+		fflush( stderr );
+	}
+	s_tickCount++;
 	if(s_runningLoops.find( loop ) != s_runningLoops.end() )
 	{
 		// We could end up here if we block the tasklet during dispatch, but we really shouldn't do that
@@ -126,11 +176,18 @@ void TickUvLoop()
 	s_runningLoops.insert( loop );
 	ON_BLOCK_EXIT([loop]{s_runningLoops.erase( loop );});
 	TELEMETRY_ZONE( "uv_run" );
+	s_insideUvRun = true;
 	uv_run(GetUvLoop(), UV_RUN_NOWAIT);
+	s_insideUvRun = false;
+	// Drain deferred channel sends AFTER uv_run returns, so tasklet switches
+	// don't happen while libuv is processing I/O events.
+	DrainDeferredSends();
 }
 
 void cleanup_uv_handle( uv_handle_t* uv_handle )
 {
+	fprintf( stderr, "DEBUG cleanup_uv_handle: handle=%p\n", (void*)uv_handle );
+	fflush( stderr );
 	Ccp::PyGilEnsure gil;
 	auto data = reinterpret_cast<HandleData*>( uv_handle->data );
 	if( data )
@@ -654,19 +711,13 @@ void StreamRecvRequest::onCallback( ICallbackParams* callbackParams )
 			sendError( "OnReceive failed to read data." );
 		}
 		else {
-			if ( g_scheduler->PyChannel_Send( m_channel, Py_True ) < 0 ) {
-				LogError( "StreamRecvRequest::onReceive failed to signal sentinel" );
-				PyErr_Clear();
-			}
+			DeferChannelSend( m_channel, Py_True );
 		}
 	}
 	if ( nread > 0 ) {
 		m_received_len += nread;
 		stopRead();
-		if ( g_scheduler->PyChannel_Send( m_channel, Py_True ) < 0 ) {
-			LogError( "StreamRecvRequest::onReceive failed to signal sentinel" );
-			PyErr_Clear();
-		}
+		DeferChannelSend( m_channel, Py_True );
 	}
 }
 
@@ -890,11 +941,8 @@ void StreamSendRequest::onCallback( ICallbackParams* callbackParams )
 		sendError("StreamSendRequest::send Failed to convert status to python int");
 		return;
 	}
-	if( g_scheduler->PyChannel_Send( m_channel, py_status ) < 0 )
-	{
-		LogError( "StreamSendRequest::send Failed to send status over channel" );
-		PyErr_Clear();
-	}
+	DeferChannelSend( m_channel, py_status );
+	Py_DECREF( py_status ); // DeferChannelSend increfs
 }
 
 void SendError(PyChannelObject* channel, std::string_view msg)
@@ -1489,8 +1537,12 @@ static PyObject *
 PyObject* StreamAcceptRequest::execute()
 {
 	TELEMETRY_ZONE( "StreamAcceptRequest::execute" );
+	fprintf( stderr, "DEBUG StreamAcceptRequest::execute: channel=%p\n", (void*)m_channel );
+	fflush( stderr );
 	if(!acquireSend("StreamAcceptRequest"))
 	{
+		fprintf( stderr, "DEBUG StreamAcceptRequest::execute: acquireSend failed\n" );
+		fflush( stderr );
 		errno = EBADF;
 		PyErr_SetFromErrno( PyExc_OSError );
 		return nullptr;
@@ -1500,15 +1552,26 @@ PyObject* StreamAcceptRequest::execute()
 	auto result = startTimeout();
 	if( result != Py_None )
 	{
+		fprintf( stderr, "DEBUG StreamAcceptRequest::execute: startTimeout returned non-None\n" );
+		fflush( stderr );
 		return nullptr;
 	}
 
 	PyObject* listen_status{ nullptr};
+	fprintf( stderr, "DEBUG StreamAcceptRequest::execute: pendingAccepts=%zu, channel_balance=%d\n",
+		handleData()->pendingAccepts.size(), g_scheduler->PyChannel_GetBalance( m_channel ) );
+	fflush( stderr );
 	if ( handleData()->pendingAccepts.empty() ) {
+		fprintf( stderr, "DEBUG StreamAcceptRequest::execute: blocking on PyChannel_Receive\n" );
+		fflush( stderr );
 		listen_status = g_scheduler->PyChannel_Receive( m_channel );
+		fprintf( stderr, "DEBUG StreamAcceptRequest::execute: PyChannel_Receive returned, listen_status=%p\n", (void*)listen_status );
+		fflush( stderr );
 	} else {
 		listen_status = handleData()->pendingAccepts.front();
 		handleData()->pendingAccepts.pop_front();
+		fprintf( stderr, "DEBUG StreamAcceptRequest::execute: got from pendingAccepts\n" );
+		fflush( stderr );
 	}
 
 	if( !listen_status )
@@ -1727,12 +1790,8 @@ void StreamConnectRequest::onCallback( ICallbackParams* callbackParams )
 		}
 		return;
 	}
-	int ret = g_scheduler->PyChannel_Send( m_channel, py_status );
-	if( ret < 0 )
-	{
-		LogError( "StreamConnectRequest::onConnect failed to send status" );
-		PyErr_Clear();
-	}
+	DeferChannelSend( m_channel, py_status );
+	Py_DECREF( py_status ); // DeferChannelSend increfs
 }
 
 extern "C" int FormatPacket( char* buf, const char* data, const uint32_t dataLen, const char* OOBData, const uint32_t OOBLen );
@@ -1967,8 +2026,17 @@ bool StreamPacketReceiveRequest::needMore() {
 PyObject* StreamPacketReceiveRequest::execute()
 {
 	TELEMETRY_ZONE( "StreamPacketReceiveRequest::execute" );
+	static int s_recvCount = 0;
+	s_recvCount++;
+	if( s_recvCount <= 5 || (s_recvCount % 1000 == 0) )
+	{
+		fprintf( stderr, "DEBUG StreamPacketRecv::execute: count=%d\n", s_recvCount );
+		fflush( stderr );
+	}
 	if( !acquireReceive( "StreamPacketReceiveRequest" ) )
 	{
+		fprintf( stderr, "DEBUG StreamPacketRecv::execute: acquireReceive FAILED (socket closed?) count=%d\n", s_recvCount );
+		fflush( stderr );
 		// Socket has most likely been closed, signal connection closed.
 		return Py_BuildValue( "(NNn)", Py_None, Py_None, 0 );
 	}
@@ -1977,28 +2045,41 @@ PyObject* StreamPacketReceiveRequest::execute()
 	auto ret = startTimeout();
 	if( ret != Py_None )
 	{
+		fprintf( stderr, "DEBUG StreamPacketRecv::execute: startTimeout failed\n" );
+		fflush( stderr );
 		return nullptr;
 	}
 	ON_BLOCK_EXIT( [&] { clearTimeout(); } );
 
 	while ( !m_timedOut && handle() && needMore() )
 	{
+		if( !handle() )
+		{
+			fprintf( stderr, "DEBUG StreamPacketRecv::execute: handle() returned null in loop!\n" );
+			fflush( stderr );
+		}
 		auto status = startRead();
 		if ( status == 0 )
 		{
 			auto sentinel = g_scheduler->PyChannel_Receive( m_channel );
 			if( !sentinel )
 			{
+				fprintf( stderr, "DEBUG StreamPacketRecv::execute: PyChannel_Receive returned NULL\n" );
+				fflush( stderr );
 				return nullptr;
 			}
 			else if( Py_IsFalse( sentinel ) )
 			{
+				fprintf( stderr, "DEBUG StreamPacketRecv::execute: PyChannel_Receive returned Py_False (CANCELLED)\n" );
+				fflush( stderr );
 				errno = ECANCELED;
 				PyErr_SetFromErrno( PyExc_OSError );
 				return nullptr;
 			}
 			else if( !Py_IsTrue(sentinel) )
 			{
+				fprintf( stderr, "DEBUG StreamPacketRecv::execute: PyChannel_Receive returned unexpected value\n" );
+				fflush( stderr );
 				CCP_LOGERR( "StreamPacketReceiveRequest received unexpected sentinel value" );
 				PyErr_BadInternalCall();
 				return nullptr;
@@ -2040,11 +2121,23 @@ int StreamPacketReceiveRequest::startRead()
 void StreamPacketReceiveRequest::readCallback( uv_stream_t* client, ssize_t nread, const uv_buf_t* buf )
 {
 	auto* data = reinterpret_cast<HandleData*>( client->data );
+	static int s_readCbCount = 0;
+	s_readCbCount++;
+	if( s_readCbCount <= 5 || (s_readCbCount % 1000 == 0) )
+	{
+		fprintf( stderr, "DEBUG readCallback: nread=%zd, count=%d, hasReceiveRequest=%d\n", nread, s_readCbCount, data->requestData->receiveRequest != nullptr );
+		fflush( stderr );
+	}
 	if( data->requestData->receiveRequest )
 	{
 		auto _this = std::reinterpret_pointer_cast<StreamPacketReceiveRequest>( data->requestData->receiveRequest );
 		auto params = Params( nread, buf );
 		_this->onCallback( &params );
+	}
+	else
+	{
+		fprintf( stderr, "DEBUG readCallback: NO receiveRequest! nread=%zd DROPPED\n", nread );
+		fflush( stderr );
 	}
 }
 
@@ -2068,34 +2161,34 @@ void StreamPacketReceiveRequest::onCallback( ICallbackParams* callbackParams )
 	ssize_t nread = params->nread;
 	Ccp::PyGilEnsure gil;
 	if ( nread < 0 ) {
+		fprintf( stderr, "DEBUG PacketRecv::onCallback: nread=%zd (error: %s)\n", nread, uv_strerror((int)nread) );
+		fflush( stderr );
 		if (nread != UV_EOF) {
 			stopRead();
 			PyErr_FromUvErr( int( nread ) );
 			sendError("OnReceive failed to read data.");
 		}
 		else {
+			fprintf( stderr, "DEBUG PacketRecv::onCallback: EOF received\n" );
+			fflush( stderr );
 			stopRead();
 			// Nothing left to read
 			m_eof = true;
-			if ( g_scheduler->PyChannel_Send( m_channel, Py_True ) < 0 ) {
-				LogError( "StreamRecvRequest::onReceive failed to signal sentinel" );
-				PyErr_Clear();
-			}
+			DeferChannelSend( m_channel, Py_True );
 		}
 	}
 	if ( nread >= 0 ) {
 		s_bytesReceived += nread;
 		m_requestData->bufWritePos += nread;
 		stopRead();
-		if ( g_scheduler->PyChannel_Send( m_channel, Py_True ) < 0 ) {
-			LogError( "StreamRecvRequest::onReceive failed to signal sentinel" );
-			PyErr_Clear();
-		}
+		DeferChannelSend( m_channel, Py_True );
 	}
 }
 
 void StreamPacketReceiveRequest::cancel()
 {
+	fprintf( stderr, "DEBUG PacketRecv::cancel called!\n" );
+	fflush( stderr );
 	stopRead();
 	if ( g_scheduler->PyChannel_Send( m_channel, Py_False ) < 0 ) {
 		LogError( "StreamRecvRequest::onReceive failed to signal sentinel" );

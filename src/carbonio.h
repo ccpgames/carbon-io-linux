@@ -109,6 +109,7 @@ extern void AugmentSocketAPI(PySocketModule_APIObject* apiObject);
 extern int InitUvLoop();
 extern void TickUvLoop();
 extern uv_loop_t * GetUvLoop();
+extern void DeferChannelSend( PyChannelObject* channel, PyObject* value );
 extern PyObject* GetStatistics();
 
 bool CreateHandleData(uv_handle_t* handle);

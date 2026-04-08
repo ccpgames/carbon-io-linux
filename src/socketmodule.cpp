@@ -3473,14 +3473,10 @@ void on_accept(uv_stream_t *handle, int status)
 		PyErr_Clear();
 		return;
 	}
-	if ( g_scheduler->PyChannel_GetBalance( channel ) < 0 )
-	{
-		g_scheduler->PyChannel_Send( channel, pyStatus );
-	}
-	else
-	{
-		handleData->pendingAccepts.push_back( pyStatus );
-	}
+	// Defer the channel send until after uv_run returns, to prevent
+	// tasklet switches that break libuv's epoll state on Linux.
+	DeferChannelSend( channel, pyStatus );
+	Py_DECREF( pyStatus ); // DeferChannelSend increfs
 }
 
 /* s.close() method.
@@ -3882,9 +3878,15 @@ sock_listen(PySocketSockObject *s, PyObject *args)
 				backlog = 1;
 			}
 			auto handle = reinterpret_cast<uv_stream_t*>(s->uv_handle);
+			fprintf( stderr, "DEBUG uv_listen: fd=%d, handle=%p, loop=%p, backlog=%d\n", (int)s->sock_fd, (void*)handle, (void*)handle->loop, backlog );
+			fflush( stderr );
 			res = uv_listen( handle, backlog, on_accept );
+			fprintf( stderr, "DEBUG uv_listen: result=%d\n", res );
+			fflush( stderr );
 			if ( res < 0 )
 			{
+				fprintf( stderr, "DEBUG uv_listen: FAILED res=%d\n", res );
+				fflush( stderr );
 				PyErr_FromUvErr( res );
 				return nullptr;
 			}
@@ -5501,7 +5503,7 @@ sock_sendmsg_afalg(PySocketSockObject *self, PyObject *args, PyObject *kwds)
     header->cmsg_level = SOL_ALG;
     header->cmsg_type = ALG_SET_OP;
     header->cmsg_len = CMSG_LEN(4);
-    uiptr = (void*)CMSG_DATA(header);
+    uiptr = (unsigned int *)CMSG_DATA(header);
     *uiptr = (unsigned int)op;
 
     /* set initialization vector */
@@ -5515,7 +5517,7 @@ sock_sendmsg_afalg(PySocketSockObject *self, PyObject *args, PyObject *kwds)
         header->cmsg_level = SOL_ALG;
         header->cmsg_type = ALG_SET_IV;
         header->cmsg_len = CMSG_SPACE(sizeof(*alg_iv) + iv.len);
-        alg_iv = (void*)CMSG_DATA(header);
+        alg_iv = (struct af_alg_iv *)CMSG_DATA(header);
         alg_iv->ivlen = iv.len;
         memcpy(alg_iv->iv, iv.buf, iv.len);
     }
@@ -5531,7 +5533,7 @@ sock_sendmsg_afalg(PySocketSockObject *self, PyObject *args, PyObject *kwds)
         header->cmsg_level = SOL_ALG;
         header->cmsg_type = ALG_SET_AEAD_ASSOCLEN;
         header->cmsg_len = CMSG_LEN(4);
-        uiptr = (void*)CMSG_DATA(header);
+        uiptr = (unsigned int *)CMSG_DATA(header);
         *uiptr = (unsigned int)assoclen;
     }
 
