@@ -10,7 +10,7 @@ target_precompile_headers(SocketCppUnitTests
         <Python.h>
         <gtest/gtest.h>
         <CCPLog.h>
-        <CcpScopeGuard.h>
+        <CCPScopeGuard.h>
 )
 target_include_directories(SocketCppUnitTests
         PRIVATE

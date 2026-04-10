@@ -28,8 +28,8 @@ target_precompile_headers(_socket PRIVATE
         <string>
         <string_view>
         <CCPLog.h>
-        <CcpMacros.h>
-        <CcpScopeGuard.h>
+        <CCPMacros.h>
+        <CCPScopeGuard.h>
 )
 target_link_libraries(_socket
         PRIVATE
@@ -113,7 +113,7 @@ target_link_libraries(_ssl
         OpenSSL::SSL
 )
 target_precompile_headers(_ssl PRIVATE
-        <CcpMacros.h>
+        <CCPMacros.h>
 )
 set_target_properties(_ssl
         PROPERTIES
@@ -147,7 +147,7 @@ target_link_libraries(_select
         Python3::Python
 )
 target_precompile_headers(_select PRIVATE
-        <CcpMacros.h>
+        <CCPMacros.h>
 )
 if(WIN32)
     target_link_libraries(_select PUBLIC ws2_32.lib)
@@ -162,10 +162,11 @@ if(CMAKE_PROJECT_NAME STREQUAL io)
         # include the C++ test suite
         add_subdirectory(tests)
 
-        if(WIN32)
-            set(ENV{PYTHONPATH} ${CMAKE_CURRENT_SOURCE_DIR}/python)
-        elseif(APPLE)
-            set(ENV{PYTHONPATH} ${CMAKE_CURRENT_SOURCE_DIR}/python)
+        set(ENV{PYTHONPATH} ${CMAKE_CURRENT_SOURCE_DIR}/python)
+        if(NOT WIN32 AND NOT APPLE)
+            # On Linux with a local CPython build, PYTHONHOME must be set so the
+            # interpreter can find its standard library and extension modules.
+            set(ENV{PYTHONHOME} "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
         endif()
         # Discovery works with the standard python interpreter because it isn't running anything, it just needs to find all
         # the defined test cases. Therefore, just use that one, even though it cannot run the discovered test cases.
@@ -204,7 +205,12 @@ if(CMAKE_PROJECT_NAME STREQUAL io)
                         "PYTHONPATH=$<TARGET_FILE_DIR:_socket>:$<TARGET_FILE_DIR:sockettesthelper>:${CMAKE_CURRENT_SOURCE_DIR}/python:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin/python:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib;BUILDFLAVOR=$<LOWER_CASE:$<CONFIG>>"
                 )
             else()
-                message(FATAL_ERROR "Unsupported platform")
+                set_tests_properties(
+                        ${PYTHON_TEST}
+                        PROPERTIES
+                        ENVIRONMENT
+                        "PYTHONPATH=$<TARGET_FILE_DIR:_socket>:$<TARGET_FILE_DIR:sockettesthelper>:${CMAKE_CURRENT_SOURCE_DIR}/python:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin/python:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib;BUILDFLAVOR=$<LOWER_CASE:$<CONFIG>>"
+                )
             endif ()
         endforeach()
     endif()
