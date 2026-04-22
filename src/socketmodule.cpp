@@ -3878,15 +3878,9 @@ sock_listen(PySocketSockObject *s, PyObject *args)
 				backlog = 1;
 			}
 			auto handle = reinterpret_cast<uv_stream_t*>(s->uv_handle);
-			fprintf( stderr, "DEBUG uv_listen: fd=%d, handle=%p, loop=%p, backlog=%d\n", (int)s->sock_fd, (void*)handle, (void*)handle->loop, backlog );
-			fflush( stderr );
 			res = uv_listen( handle, backlog, on_accept );
-			fprintf( stderr, "DEBUG uv_listen: result=%d\n", res );
-			fflush( stderr );
 			if ( res < 0 )
 			{
-				fprintf( stderr, "DEBUG uv_listen: FAILED res=%d\n", res );
-				fflush( stderr );
 				PyErr_FromUvErr( res );
 				return nullptr;
 			}
